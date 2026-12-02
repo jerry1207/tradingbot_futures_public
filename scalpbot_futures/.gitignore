@@ -1,0 +1,17 @@
+config.json
+.env
+state*.json
+account_snapshot*.json
+journal*.csv
+account_history*.csv
+income_ledger*.csv
+income_sync*.json
+.income.lock
+logs/
+.venv/
+__pycache__/
+STOP
+.lock
+.poll.lock
+*.tmp
+order_sync*.json

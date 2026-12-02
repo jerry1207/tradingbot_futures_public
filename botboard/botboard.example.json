@@ -1,0 +1,1 @@
+{"bind":"127.0.0.1","port":8080,"password_hash":"","session_hours":12,"bots":{"s7f":"~/s7bot_futures","scalpf":"~/scalpbot_futures","c4":"~/c4bot","s7":"~/s7bot","scalp":"~/scalpbot"},"allowed_hosts":[],"show_spot_archive":false,"futures_wallet_start":null}

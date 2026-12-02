@@ -1,0 +1,40 @@
+# ── 절대 올리면 안 되는 것: 키·토큰·설정·상태·거래기록 ──
+.env
+.env.*
+*.env
+config.json
+botboard.json
+state*.json
+account_snapshot*.json
+income_sync*.json
+*.csv
+*.key
+*.pem
+id_*
+STOP
+.lock
+.poll.lock
+.shadow.lock
+*.tmp
+*.new
+
+# 로그·가상환경·캐시
+logs/
+*.log
+.venv/
+venv/
+__pycache__/
+*.pyc
+plans/
+
+# 백업·데이터·결과
+backups/
+*_backup*/
+*.bak
+*.tar.gz
+*.zip
+data/
+cache/
+.cache/
+results/
+.tradingbot-futures/
