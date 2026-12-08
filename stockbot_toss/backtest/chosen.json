@@ -1,0 +1,18 @@
+{
+  "KR": {
+    "style": "volume_surge",
+    "mode": "late_close",
+    "hold": 5,
+    "stop": 0.05,
+    "tp": 0.05,
+    "use_aff": true,
+    "window": "kr_afternoon",
+    "late_avg": 0.002665535687190945,
+    "early_avg": 0.0035024171749334356,
+    "late_n": 484,
+    "early_n": 260,
+    "late_win": 0.5165289256198347,
+    "mdd": 0.2942300142484531
+  },
+  "US": null
+}

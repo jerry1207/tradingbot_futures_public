@@ -147,6 +147,8 @@ cd ~/s7bot_futures && python3 s7bot_futures.py status
 cd ~/s7bot_futures && python3 s7bot_futures.py check
 cd ~/s7bot_futures && python3 s7bot_futures.py income 30
 cat ~/scalpbot_futures/journal.csv                                   # 단타 일지 (어시스턴트에게 줄 때)
+cd ~/scalpbot_futures && python3 scalpbot_futures.py guards          # (1.7) 안전장치: 오늘 실현 손익/한도, BTC 24h·1h, 피드 미수신 연속 회차
+cd ~/scalpbot_futures && python3 scalpbot_futures.py real-sync       # (1.7) 실전 체결 대조 지금 실행 → real_trades.csv (봇보드 'CSV 받기')
 jq '{coins, vol_mult, hold_days, capital_usdt, max_order_usdt, budget_cap_usdt}' ~/s7bot_futures/config.json
 
 # 자동주문 끄기/켜기 (config의 auto_enabled만 바뀜)
@@ -194,16 +196,23 @@ python3 -m json.tool config.json > /dev/null && echo OK            # config 편�
 |---|---|
 | 매일 03:00 / 09:00 / 16:00 / 21:00 직후 (약 :13~:15) | 단타 후보 스캔 → 등급 → 추천·보통 최대 2건을 `feed_send.py --auto`로 전송 (없으면 `none`). 박스 일지 기록, `evaluate.py`와 `atr_eval.py`로 지난 결과 갱신, 채팅으로 요약 |
 | 매주 일요일 21:00 회차 | 주간 요약: 승률, 실제 평균 손익비, 등급별 결과, ATR 익절 섀도 비교, 자동 vs 직접 승인 |
+| 매주(또는 팟캐스트 때) | `botboard/weekly_econ.json` 갱신·푸시 (봇보드 경제 흐름 카드의 주간 요약 글; 10일 넘게 안 바뀌면 경고). 지표 숫자는 서버가 자동 |
 | 매일 12:00 | 점심 경제 뉴스 팟캐스트(약 5분 음성): 한국 경제, 미국 증시와 금리, 환율, 원자재, 경제 용어 하나(이미 다룬 용어 반복 금지) |
 | 2027-01-03 (토) 10:00 | 두 달 판단 (5장 기준). 필요하면 서버 `journal.csv`와 `income 60` 출력을 요청 |
 
 ## 10. 미해결 / 다음 할 일
+- [ ] **봇보드 3.1.0 + 주식봇 0.1.2 배포**: `cd ~/tradingbot-futures && git pull --ff-only && ./update.sh botboard stock` → healthz `ok 3.1.0-futures`. 자산 배분은 `~/stockbot_toss/balance_snapshot.json`(15분·시작 직후, 부동산=O, 주식=그 외+현금). 확인: `cd ~/stockbot_toss && .venv/bin/python stockbot_toss.py balance-snapshot --check` (비밀 없음). 11월 이체가 월 손익에 안 들어가면 `cd ~/scalpbot_futures && python3 scalpbot_futures.py income 7 --backfill 90` (읽기 전용). `allocation.json`·`capital_ledger.json` 은 그대로.
+- [ ] **봇보드 3.0.0 배포**: `cd ~/tradingbot-futures && git pull --ff-only && ./update.sh botboard` → `curl -s localhost:8080/healthz` 가 `ok 3.0.0-futures`. 스윙 탭은 없고 합계에 스윙(종료) 한 줄, 경제 일정은 자동, 단타 카드에 BTC 급락 휴식, 주식봇은 파일 없으면 "아직 연결 안 됨", 자산 배분은 화면 또는 `python3 botboard.py allocation`. `capital_ledger.json`·`allocation.json`·`botboard.json` 은 그대로.
+- [ ] **봇보드 2.9.0 + 단타F 1.7.0 배포 (12/3 작성)**: `cd ~/tradingbot-futures && git pull && ./update.sh scalp botboard` → healthz `ok 2.9.0-futures`,
+  `cd ~/scalpbot_futures && python3 scalpbot_futures.py guards` 로 안전장치 3줄 확인, 텔레그램 `/sfstatus` 에 🛡 줄 확인, 30분 안에 `real_trades.csv` 생김(바로: `real-sync`).
+  아래 "서버 안전장치·실전 체결 대조 (1.7.0)" 참고.
 - [ ] **11/02 09:15 이후** 스윙F `status`에 ETH·SOL 각 $350 대기가 보이는지 확인해요. 설정 확인용 `jq` 출력도 아직 못 받았어요.
 - [ ] **오늘 21시 회차** 이후 단타F 첫 자동주문이 🤖 표시와 $180으로 들어갔는지 `status`로 확인해요(16시 ZAMA는 `auto_hours` 설정 전이라 `auto=fallback`, 즉 버튼으로 받은 건이에요).
 - [ ] 남는 약 $400을 Simple Earn으로 옮기고, 선물 지갑에 $1,930 이상 남았는지 확인해요.
 - [ ] 서버 코드 버전 확인: `~/tradingbot-futures/update.sh status` (기대값: 단타F 1.3.1-futures-exitfix, 스윙F 1.2-futures-fillfix, 봇보드 2.2.2-futures).
 - [ ] 봇보드 2.5.0 + 단타F 1.5.0 (`order` 주문 관리·`order_sync` 불일치 표시) 배포: `~/tradingbot-futures/update.sh` → healthz `ok 2.5.0-futures`, 단타F 행에 '관리' 버튼 확인. 자세한 건 `botboard/README.md` 의 2.5.0 변경.
 - [ ] 봇보드 2.6.0 (단타 월간 손익 달력) 배포: `~/tradingbot-futures/update.sh botboard` → healthz `ok 2.6.0-futures`, 단타 선물·요약 탭에 달력·호버 승률 확인. 자세한 건 `botboard/README.md` 의 2.6.0 변경.
+- [ ] 봇보드 2.8.0 (경제 지표 자동 갱신 + 자금·출금 기록) 배포: `cd ~/tradingbot-futures && git pull && ./update.sh botboard` → healthz `ok 2.8.0-futures`, 계좌 카드 아래 '자금 · 출금' 카드와 경제 흐름 카드의 '실시간 지표' 확인. 시작 자본 $2,338(`start_capital`), 기록은 서버 `~/botboard/capital_ledger.json`(저장소 밖, update.sh 보호). 경제 지표는 서버가 Yahoo/Binance 공개 시세에서 10분마다 받아 오고(`econ_live`), 주간 글 `weekly_econ.json` 은 여전히 피코가 올려야 바뀌어요(11/15 이후 멈췄던 원인). 출금 규칙: 이익 난 달만·이월 손실 먼저 메우고 50%, (잔고+총 출금)이 시작×2($4,676)이면 잔고 20%, 단타 1회×동시×1.01 은 항상 남김. 자세한 건 `botboard/README.md` 의 2.8.0 변경.
 - [ ] 봇보드 2.7.0 + 단타F 1.6.0 (총 한도 자동 = 1회×동시, 보유금 확인·주문 직전 보유금 가드) 배포: `~/tradingbot-futures/update.sh` (2.6.0 도 같이 올라가요) → healthz `ok 2.7.0-futures`, 단타 설정 카드에 총 한도(자동)·필요 증거금·보유금 줄 확인. 자세한 건 `botboard/README.md` 의 2.7.0 변경.
 - [ ] (이전) 봇보드 2.3.0 + 스윙F 1.3 / 단타F 1.4.0 (`close` 명령) 배포: `~/tradingbot-futures/update.sh` 실행 후 봇보드에서 설정 카드·종료 버튼이 보이는지 확인해요. 자세한 건 `botboard/README.md` 의 2.3.0 변경.
 - [ ] 11/15: ATR 익절 + 등급 세분화 2주 결과 정리. 그 다음 후보 기준 2개(`backtest_variants`) 섀도 비교 시작.
@@ -217,3 +226,23 @@ python3 -m json.tool config.json > /dev/null && echo OK            # config 편�
 ### ATR 익절 배수 그림자 (1.00 / 1.25 / 1.50)
 - 실주문 익절은 그대로 진입 + 1.25×ATR1h (최소 +2%) 입니다. 1.00×와 1.50×는 저널 그림자만 기록해요 (`crypto-watcher/scalp/atr_eval.py`, `atr_mult_report.py`).
 - 서버 자동규칙 백테스트 로그: `~/backtest_plan/results/scalp_atr_mult/` (`bt_scalp_atr_mult.py` 를 `~/backtest_plan/` 에 두고 실행). `update.sh` 로 봇을 재배포할 필요는 없어요.
+
+
+### 서버 안전장치·피드 미수신 알림·실전 체결 대조 (단타F 1.7.0 / 봇보드 2.9.0, 2026-12-03)
+- 배경: 12/3 저녁 BTC 24시간 -9% 급락과 피코 쪽 피드 값 유실. 피코 루틴에만 있던 급락 휴식을 서버에도 넣어서 피코가 멈춰도 지켜지게 했어요.
+- **하루 손실 한도:** 오늘(KST) 종료된 단타 실현 순손익 ≤ -$40 (`daily_loss_limit_usdt`) → 그날 남은 시간 새 진입(자동·버튼) 금지, 알림 1번, 다음 날 0시 해제.
+  ($250 × 손절 약 -3.5% ≈ -$9 이라 손절 4~5번에 해당.) 피코 루틴의 "하루 B -8% 쉬기"는 12/17까지 기록만 하는 실험이라 별개예요.
+- **BTC 급락 가드:** BTCUSDT 24h ≤ -8% 또는 최근 6시간 안 1시간봉 ≤ -5% 이면 래치를 잡고 새 진입을 막아요. (1.7.1) 숫자가 풀려도 되돌림이 확인될 때까지 유지해요.
+  재개 조건(모두 필요, 그 순간 발동 조건도 꺼져 있어야 함): 저점 대비 +3%(`btc_guard_rebound_pct`) · 최근 2시간 신저점 없음(`btc_guard_nolow_h`) · 직전 마감 1시간 양봉 2개(`btc_guard_green_n`). 저점(`crash_low`)은 발동 이후 최저가, 상태 파일에 저장.
+  48시간(`btc_guard_max_h`)이 지나도 되돌림이 없으면 알림 1번, 자동 해제는 안 함. 시세 30분 이상 실패 시 래치 유지·신규 발동/해제 안 함.
+  기준은 데이터로 찾은 최적값이 아니라 판단으로 정한 선이라 1/3 리뷰 때 12월 데이터로 다시 봐요.
+
+### BTC 급락 가드 되돌림 재개 (단타F 1.7.1-futures-rebound, 2026-12-04)
+- 배포: `cd ~/tradingbot-futures && git pull && ./update.sh scalp` → `python3 scalpbot_futures.py guards` 에 저점·대비 %·양봉·남은 조건, `/sfstatus` 🛡 줄 확인. 봇보드 버전은 그대로 2.9.0-futures.
+- 이미 가드가 켜진 채로 올리면, 기존 `btc_on` 래치를 유지하고 저점이 없으면 그때의 최근 6시간 최저가로 채워요. 24h/1h 숫자만 좋아져도 바로 풀리지 않아요.
+- 두 가드 모두 이미 잡은 포지션의 손절/익절과 걸려 있는 미체결 진입은 건드리지 않아요. 미체결까지 막으려면 `/sfstop`.
+- **피드 미수신:** :45 에 그 회차 피드가 없으면 `⚠️ 피드 미수신 N회차째` 알림. `fallback_buttons=false` 로 대체 버튼을 끌 수 있어요 (기본 true = 예전 동작).
+- **실전 체결 대조:** 서버 `~/scalpbot_futures/real_trades.csv` (바이낸스 userTrades·수수료·펀딩 기준, 30분마다). 봇보드 단타F 카드 "실전 체결" 칸과
+  `GET /api/real_trades(.csv)`. 박스에서 `python3 tools/reconcile_journal.py --real <CSV> --since 2026-12-04` 로 저널(가상 B)과 진입가 차이·결과 불일치·미체결을 비교해요.
+- **봇보드 홈 화면 앱:** http(`http://<SERVER_HOST>:8080`)에서는 Chrome "홈 화면에 추가 → 바로가기"(탭으로 열림). 주소창 없는 앱 설치는 HTTPS 가 필요해서
+  서버에서 `sudo tailscale serve --bg 8080` → `https://<SERVER_HOST>.<tailnet>.ts.net` 을 `allowed_hosts` 에 넣고 재시작 → 폰 Chrome ⋮ → 앱 설치. 자세한 건 `botboard/README.md` 방법 C.

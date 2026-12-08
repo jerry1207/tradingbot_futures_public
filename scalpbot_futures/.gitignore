@@ -15,3 +15,5 @@ STOP
 .poll.lock
 *.tmp
 order_sync*.json
+real_trades*.json
+real_trades*.csv

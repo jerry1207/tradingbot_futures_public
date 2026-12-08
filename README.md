@@ -10,7 +10,8 @@
 |---|---|---|
 | `s7bot_futures/` | `~/s7bot_futures` | 스윙F (ETH·SOL, 거래량 1.5배, 10일 보유, 1배 롱, 매일 09:15) |
 | `scalpbot_futures/` | `~/scalpbot_futures` | 단타F (전 회차 자동주문 03/09/16/21시, 1배 롱, $180/회) |
-| `botboard/` | `~/botboard` | 봇보드 (읽기 전용 대시보드) |
+| `botboard/` | `~/botboard` | 봇보드 3.1 (단타·출금·경제 일정·토스 잔고 자동 배분. 스윙은 종료 손익만) |
+| `stockbot_toss/` | `~/stockbot_toss` | 토스증권 한국·미국 주식 (기본 dry_run, 롱만) |
 | `update.sh` | `~/tradingbot-futures/update.sh` | 서버 업데이트 스크립트 |
 
 ## 패치 받기 (서버에서)
@@ -18,7 +19,7 @@
 ```bash
 ~/tradingbot-futures/update.sh --dry-run   # 미리보기 (아무것도 안 바꿈)
 ~/tradingbot-futures/update.sh             # 적용 (전체)
-~/tradingbot-futures/update.sh scalp       # 단타F만 (s7 / scalp / botboard)
+~/tradingbot-futures/update.sh scalp       # 단타F만 (s7 / scalp / botboard / stock)
 ```
 
 update.sh 가 하는 일:

@@ -1,0 +1,5 @@
+# 실전 봇(stockbot_toss.py)은 표준 라이브러리만 써요. 아래는 백테스트 전용입니다.
+yfinance>=0.2.50
+finance-datareader>=0.9.90
+pandas>=2.0
+numpy>=1.26

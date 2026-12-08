@@ -1,0 +1,17 @@
+config.json
+.env
+.env.*
+state*.json
+token_cache.json
+balance_snapshot.json
+tg_offset.json
+journal*.csv
+inbox/
+logs/
+.venv/
+__pycache__/
+STOP
+.lock
+*.tmp
+backtest/cache/
+*.pyc

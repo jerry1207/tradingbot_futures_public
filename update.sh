@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # tradingbot-futures 서버 업데이트 스크립트
 #
-#   ~/tradingbot-futures/update.sh                 전체 업데이트 (s7 + scalp + botboard)
-#   ~/tradingbot-futures/update.sh s7              스윙F만   (scalp / botboard 도 같은 방식)
+#   ~/tradingbot-futures/update.sh                 전체 업데이트 (s7 + scalp + botboard + stock)
+#   ~/tradingbot-futures/update.sh s7              스윙F만   (scalp / botboard / stock 도 같은 방식)
 #   ~/tradingbot-futures/update.sh --dry-run       미리보기만 (아무것도 안 바꿈, 자체 테스트는 실행)
 #   ~/tradingbot-futures/update.sh status          지금 버전·보류 상태 보기
 #   ~/tradingbot-futures/update.sh backups [comp]  백업 목록
@@ -13,7 +13,7 @@
 # 하는 일: git pull --ff-only → 바뀐 커밋 보여주기 → 바뀐 봇만: 저장소 사본으로 selftest
 #          (실패하면 그 봇은 교체 안 함) → 바뀔 코드 파일만 ~/backups/ 에 백업 → .new 로 복사 후 mv 로 교체
 #          → VERSION 출력 → check(봇) 또는 재시작+healthz(봇보드) → 요약
-# 절대 안 건드리는 것: config.json, .env, botboard.json, state*.json, account_snapshot*.json, income_sync*.json, 일지·income CSV, logs/, .venv/, plans/, crontab
+# 절대 안 건드리는 것: config.json, .env, botboard.json, capital_ledger.json, allocation.json, balance_snapshot.json, real_trades.json/csv, state*.json, token_cache.json, 일지·income CSV, logs/, .venv/, plans/, crontab
 set -uo pipefail
 
 # ── 실행 중 git pull 로 이 파일이 바뀌어도 안전하도록 임시 사본으로 다시 실행 ──
@@ -30,19 +30,19 @@ REPO="$TB_REPO_DIR"
 BACKUP_ROOT="$HOME/backups"
 STATE_DIR="$HOME/.tradingbot-futures"
 KEEP_BACKUPS=10
-ALL_COMPS="s7 scalp botboard"
+ALL_COMPS="s7 scalp botboard stock"
 
-comp_dir()   { case "$1" in s7) echo s7bot_futures;; scalp) echo scalpbot_futures;; botboard) echo botboard;; esac; }
-comp_main()  { case "$1" in s7) echo s7bot_futures.py;; scalp) echo scalpbot_futures.py;; botboard) echo botboard.py;; esac; }
-comp_label() { case "$1" in s7) echo "스윙F(s7)";; scalp) echo "단타F(scalp)";; botboard) echo "봇보드";; esac; }
-is_comp()    { case "$1" in s7|scalp|botboard) return 0;; *) return 1;; esac; }
+comp_dir()   { case "$1" in s7) echo s7bot_futures;; scalp) echo scalpbot_futures;; botboard) echo botboard;; stock) echo stockbot_toss;; esac; }
+comp_main()  { case "$1" in s7) echo s7bot_futures.py;; scalp) echo scalpbot_futures.py;; botboard) echo botboard.py;; stock) echo stockbot_toss.py;; esac; }
+comp_label() { case "$1" in s7) echo "스윙F(s7)";; scalp) echo "단타F(scalp)";; botboard) echo "봇보드";; stock) echo "주식(toss)";; esac; }
+is_comp()    { case "$1" in s7|scalp|botboard|stock) return 0;; *) return 1;; esac; }
 
 # 서버 전용 파일: 저장소에 있어도(있으면 안 되지만) 절대 덮어쓰거나 지우지 않음
 is_protected() {
   local rel="$1" base; base="$(basename "$rel")"
   case "$rel" in logs/*|.venv/*|venv/*|plans/*|*/__pycache__/*|__pycache__/*) return 0;; esac
   case "$base" in
-    config.json|botboard.json|.env|.env.*|*.env|state*.json|account_snapshot*.json|income_sync*.json|.income.lock|*.csv|*.log|*.key|*.pem|STOP|.lock|.poll.lock|*.pyc) return 0;;
+    config.json|botboard.json|capital_ledger*.json|allocation.json|balance_snapshot.json|real_trades*.json|.env|.env.*|*.env|state*.json|account_snapshot*.json|income_sync*.json|.income.lock|token_cache.json|tg_offset.json|*.csv|*.log|*.key|*.pem|STOP|.lock|.poll.lock|*.pyc) return 0;;
   esac
   return 1
 }
@@ -55,7 +55,21 @@ bot_python() {   # 봇 cron 과 같은 파이썬(.venv)을 씀. 봇보드는 시
   local comp="$1" d="$HOME/$(comp_dir "$1")"
   if [ "$comp" != botboard ] && [ -x "$d/.venv/bin/python" ]; then echo "$d/.venv/bin/python"; else command -v python3; fi
 }
-file_version() { grep -m1 -E '^VERSION *=' "$1" 2>/dev/null | sed -E 's/^VERSION *= *["'\'']?([^"'\'']*)["'\'']?.*/\1/'; }
+# 파일 맨 위의 VERSION = "..." 를 읽어요.
+# 봇보드 3.0 은 botboard.py 가 아니라 bb/runtime.py 에 있어요. 옛 한 파일 배치도 그대로 읽어요.
+_read_version_assign() {
+  grep -m1 -E '^VERSION *=' "$1" 2>/dev/null | sed -E 's/^VERSION *= *["'\'']?([^"'\'']*)["'\'']?.*/\1/'
+}
+file_version() {
+  local f="$1" v dir
+  [ -n "$f" ] && [ -f "$f" ] || return 0
+  v="$(_read_version_assign "$f")"
+  if [ -n "$v" ]; then printf '%s\n' "$v"; return 0; fi
+  dir="$(dirname "$f")"
+  if [ -f "$dir/bb/runtime.py" ]; then
+    _read_version_assign "$dir/bb/runtime.py"
+  fi
+}
 
 # ── 인자 ──
 ACTION="update"; DRY=0; FORCE=0; COMPS=(); RB_COMP=""; RB_NAME=""
@@ -65,11 +79,11 @@ while [ $# -gt 0 ]; do
     --force) FORCE=1;;
     -h|--help|help) sed -n '2,18p' "$TB_SELF_COPY" | sed 's/^# \{0,1\}//'; exit 0;;
     all) COMPS=($ALL_COMPS);;
-    s7|scalp|botboard) COMPS+=("$1");;
+    s7|scalp|botboard|stock) COMPS+=("$1");;
     status) ACTION=status;;
     backups) ACTION=backups; if [ $# -gt 1 ] && is_comp "$2"; then RB_COMP="$2"; shift; fi;;
     rollback) ACTION=rollback; shift
-      [ $# -gt 0 ] && is_comp "$1" || die "사용법: update.sh rollback <s7|scalp|botboard> [백업폴더이름]"
+      [ $# -gt 0 ] && is_comp "$1" || die "사용법: update.sh rollback <s7|scalp|botboard|stock> [백업폴더이름]"
       RB_COMP="$1"
       if [ $# -gt 1 ] && [[ "$2" != --* ]]; then RB_NAME="$2"; shift; fi;;
     *) die "모르는 옵션: $1  (update.sh --help)";;
@@ -112,6 +126,13 @@ post_check() {   # $1 comp → 0 정상 / 1 경고
     local py rc out; py="$(bot_python "$comp")"
     out="$(cd "$d" && timeout 180 "$py" "$main" check 2>&1)"; rc=$?
     printf '%s\n' "$out" | sed 's/^/   │ /'
+    if [ "$comp" = stock ] && systemctl --user is-active --quiet stockbot-toss 2>/dev/null; then
+      if systemctl --user restart stockbot-toss; then
+        say "   재시작: systemctl --user restart stockbot-toss (잔고 스냅샷은 시작 직후, 이후 15분마다)"
+      else
+        say "   ⚠️ stockbot-toss 재시작 실패. 직접: systemctl --user restart stockbot-toss"
+      fi
+    fi
     if [ $rc -eq 0 ] && ! printf '%s' "$out" | grep -qE '❌|Traceback'; then return 0; fi
     say "   ⚠️ check 결과를 확인하세요 (종료코드 $rc)"; return 1
   fi
@@ -293,5 +314,5 @@ hr
 if [ $DRY -eq 1 ]; then say "📋 미리보기 결과 (아무것도 안 바꿨어요)"; else say "📋 업데이트 결과"; fi
 for c in "${COMPS[@]}"; do say "  - $(comp_label "$c"): ${VER[$c]:-?} · ${RESULT[$c]:-?}"; done
 say "  설정·키(.env)·state·일지·logs·.venv·crontab 은 건드리지 않았어요."
-if [ $ANY_FAIL -ne 0 ]; then say "⚠️ 확인할 항목이 있어요. 문제 있으면: update.sh rollback <s7|scalp|botboard>"; exit 2; fi
+if [ $ANY_FAIL -ne 0 ]; then say "⚠️ 확인할 항목이 있어요. 문제 있으면: update.sh rollback <s7|scalp|botboard|stock>"; exit 2; fi
 exit 0

@@ -54,6 +54,10 @@ Commands (run from this folder):
   python3 scalpbot_futures.py set-keys      enter the futures-only Binance API key/secret (hidden input, saved to .env)
   python3 scalpbot_futures.py set-feed [--new | --copy-spot]  feed URL + secret (--copy-spot: share ~/scalpbot feed, not printed)
   python3 scalpbot_futures.py tgtest        send one Telegram test message and register the /sf commands
+  python3 scalpbot_futures.py guards        (1.7) show the safety guards: today's realized P&L vs daily_loss_limit_usdt, BTC 24h /
+                                     worst 1h vs btc_guard_*, 되돌림 대기(저점·반등·양봉), feed-miss streak, fallback buttons. Read-only (public klines only).
+  python3 scalpbot_futures.py real-sync [--all]  (1.7) real fill reconciliation now -> real_trades.csv (userTrades + funding,
+                                     read-only signed GETs; tick does it every 30 min, max 12 trades per batch; --all re-reads all)
   python3 scalpbot_futures.py selftest      offline tests with a fake futures exchange + fake Telegram (no network)
 Standard library only. Python 3.8+.
 """
@@ -63,7 +67,7 @@ from datetime import datetime, timezone, timedelta
 HERE = os.path.dirname(os.path.abspath(__file__))
 KST = timezone(timedelta(hours=9))
 HOUR_MS = 3_600_000
-VERSION = "1.6.0-futures-balguard"
+VERSION = "1.7.1-futures-rebound"
 NAME = "단타봇F"
 BOT_ID = "scalpbot_futures"
 ENV_PREFIX = "SF_"
@@ -117,6 +121,19 @@ DEFAULT_CFG = {
     "max_entry_above_pct": 2.0,
     "max_entry_below_pct": 15.0,
     "max_tp_pct": 50.0,
+    # (1.7) 서버 자체 안전장치: 새 진입(자동주문·롱 버튼)만 막고, 이미 잡은 포지션의 손절/익절은 그대로
+    "daily_loss_guard": True,            # 오늘(KST) 단타 실현 순손익 <= -daily_loss_limit_usdt 면 그날 남은 시간 새 진입 금지
+    "daily_loss_limit_usdt": 40.0,
+    "btc_guard": True,                   # BTC 24h <= btc_guard_24h_pct 또는 최근 btc_guard_lookback_h 시간 안 1h 봉 <= btc_guard_1h_pct 면 새 진입 금지
+    "btc_guard_24h_pct": -8.0,
+    "btc_guard_1h_pct": -5.0,
+    "btc_guard_lookback_h": 6,
+    "btc_guard_rebound_pct": 3.0,        # (1.7.1) 재개: 저점 대비 이 % 이상 반등
+    "btc_guard_nolow_h": 2,              # (1.7.1) 재개: 이 시간 동안 신저점 없음
+    "btc_guard_green_n": 2,              # (1.7.1) 재개: 직전 마감 1시간 양봉 개수
+    "btc_guard_max_h": 48,               # (1.7.1) 이 시간이 지나도 되돌림이 안 되면 알림 1번(자동 해제는 안 함, 0=알림 없음)
+    "fallback_buttons": True,            # (1.7) 피드 미수신 회차에 규칙 스크리너 대체 버튼을 보낼지 (false = 경고만, 버튼 없음)
+    "real_fills": True,                  # (1.7) 실전 체결 대조: userTrades·펀딩으로 real_trades.csv 를 30분마다 갱신 (실전만, 읽기 전용 API)
     "api_key": "", "api_secret": "", "telegram_token": "", "telegram_chat_id": "",
     "trade_base": "https://fapi.binance.com",
     "tags_url": "https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products?includeEtf=true",
@@ -192,6 +209,23 @@ def validate_cfg(cfg):
         sys.exit("auto_max_per_run 은 0 이상 정수예요.")
     if not isinstance(cfg.get("auto_enabled", True), bool):
         sys.exit("auto_enabled 는 true / false 예요.")
+    for k in ("daily_loss_guard", "btc_guard", "fallback_buttons", "real_fills"):
+        if not isinstance(cfg.get(k, DEFAULT_CFG[k]), bool):
+            sys.exit(f"{k} 는 true / false 예요.")
+    def _numv(k, lo, hi):
+        v = cfg.get(k, DEFAULT_CFG[k])
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (lo <= float(v) <= hi):
+            sys.exit(f"{k} 는 {lo:g} ~ {hi:g} 사이 숫자예요. 지금 값: {v!r}")
+        cfg[k] = float(v)
+    _numv("daily_loss_limit_usdt", 1, 100000); _numv("btc_guard_24h_pct", -90, -0.5); _numv("btc_guard_1h_pct", -90, -0.5)
+    _numv("btc_guard_rebound_pct", 0.1, 50)
+    def _intv(k, lo, hi):
+        v = cfg.get(k, DEFAULT_CFG[k])
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            sys.exit(f"{k} 는 {lo}~{hi} 정수예요. 지금 값: {v!r}")
+        cfg[k] = int(v)
+    _intv("btc_guard_lookback_h", 1, 24); _intv("btc_guard_nolow_h", 1, 24)
+    _intv("btc_guard_green_n", 1, 12); _intv("btc_guard_max_h", 0, 168)
     cfg["run_hours"], cfg["auto_hours"] = list(hs), list(ah)
     SLOTS = hs
     return cfg
@@ -1515,6 +1549,7 @@ def verify_envelope(cfg, st, raw):
 
 def handle_feed_payload(cfg, st, d):
     st["feed_seen"] = (st["feed_seen"] + [d["id"]])[-500:]
+    st["feed_miss"] = 0                   # (1.7) a signed feed message arrived -> missed-slot streak ends
     ev = {"t": now_ms(), "id": d["id"], "type": d["type"], "iat": int(d["iat"] * 1000)}
     if d["type"] == "none":
         ev["result"] = "none"
@@ -1680,7 +1715,7 @@ def handle_update(cfg, st, u):
     elif low.startswith("/sfstatus"):
         tg_send(cfg, f"[{NAME}] " + status_text(cfg, st))
     elif low.startswith("/sfhelp") or low == "/start":
-        tg_send(cfg, f"[{NAME}] /sfstatus 현황 · /sfstop 진입 중지(미체결 진입 취소, 손절/익절은 유지) · /sfresume 재개 · "
+        tg_send(cfg, f"[{NAME}] /sfstatus 현황(안전장치·피드 미수신 포함) · /sfstop 진입 중지(미체결 진입 취소, 손절/익절은 유지) · /sfresume 재개 · "
                      "/autooff 새벽 자동주문 끄기(버튼으로 받기) · /autoon 켜기")
 
 def on_pass(cfg, st, p):
@@ -1725,6 +1760,9 @@ def on_buy(cfg, st, p):
         return f"{p['coin']}: 유효시간이 지나서 주문 안 해요."
     if kill_switch_on(cfg):
         return f"{p['coin']}: ⛔ 킬 스위치 ON 이라 주문 안 해요. /sfresume 후 다시 눌러 주세요."
+    gw = guard_refusal(cfg, st)           # (1.7) daily loss limit / BTC crash guard: new entries only
+    if gw:
+        return f"{p['coin']}: 주문 안 함 → {gw}"
     why = gate_coin(cfg, st, p["coin"])   # re-check: exclusions may have changed since the proposal
     usdt = min(p["usdt"], cfg["per_trade_usdt"])
     why = why or cap_refusal(cfg, st, usdt)      # a resting (unfilled) entry counts toward max_open / caps like any open trade
@@ -2927,6 +2965,10 @@ def status_text(cfg, st):
              f"오늘 사용 ${b['day_used']:g}/${cfg['daily_budget_usdt']:g} · 진행 중 {b['open_n']}건 ${b['open_usdt']:g}/${cfg['total_cap_usdt']:g} · 1회 ${cfg['per_trade_usdt']:g}",
              f"종료 {len(closed)}건 누적 수수료 ${fees:.3f} · 누적 펀딩 ${fund:+.4f}",
              auto_line(cfg)]
+    try:
+        lines += guard_lines(cfg, st)      # (1.7)
+    except Exception as e:
+        lines.append(f"🛡 안전장치 상태 확인 실패 ({type(e).__name__})")
     for pid in st["order"][-6:]:
         p = st["proposals"][pid]; t = p.get("trade") or {}
         x = f"  {pid} {p['coin']} {p['decision'] or '대기'}" + (" 🤖" if p.get("auto") in ("auto", "skipped") else "")
@@ -2946,6 +2988,403 @@ def status_text(cfg, st):
     if st.get("bad_sig"):
         lines.append(f"⚠️ 서명 불일치 피드 메시지 {st['bad_sig']}건 무시함")
     return "\n".join(lines)
+
+# ---------------------------------------------------------------- (1.7.1) server safety guards: daily loss limit + BTC crash (rebound release)
+# Both guards block NEW entries only (auto orders and 롱 buttons both go through on_buy). Filled positions keep their
+# exchange-side stop-loss / take-profit, resting entries are left alone (kill switch /sfstop cancels those).
+# BTC: latch on 24h / 1h crash; release only after the trigger has cleared AND a rebound is confirmed
+# (price >= crash_low * (1+rebound%), no new low for nolow_h hours, last green_n closed 1h candles are green).
+GUARD_BTC_TTL_MS = 5 * 60_000         # BTCUSDT 1h klines are re-read at most every 5 min (public API, weight 1-2)
+GUARD_BTC_STALE_MS = 30 * 60_000      # a fetch error keeps using the last numbers for up to 30 min, then the BTC guard is unknown
+
+def today_realized(cfg, st, now=None):
+    """Sum of booked net P&L (USDT, fees + funding included) of scalp trades CLOSED today (KST) in this mode's state."""
+    day = kst_day(now or now_ms()); tot = 0.0
+    for p in st["proposals"].values():
+        t = p.get("trade") or {}
+        if t.get("status") == "closed" and t.get("exit_ms") and isinstance(t.get("pnl_usdt"), (int, float)) and kst_day(t["exit_ms"]) == day:
+            tot += t["pnl_usdt"]
+    return round(tot, 4)
+
+def btc_guard_params(cfg=None):
+    c = cfg or {}
+    return {"chg24": float(c.get("btc_guard_24h_pct", -8)), "h1": float(c.get("btc_guard_1h_pct", -5)),
+            "lb": int(c.get("btc_guard_lookback_h", 6)), "rebound": float(c.get("btc_guard_rebound_pct", 3)),
+            "nolow_h": int(c.get("btc_guard_nolow_h", 2)), "green_n": int(c.get("btc_guard_green_n", 2)),
+            "max_h": int(c.get("btc_guard_max_h", 48))}
+
+def btc_parse_klines(ks, now=None):
+    """Normalize kline tuples/lists -> dicts. A candle is closed when its close_ms < now (forming otherwise)."""
+    now = int(now or now_ms()); out = []
+    for r in ks or []:
+        if isinstance(r, dict):
+            o, h, lo, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+            t0, t1 = int(r["open_ms"]), int(r.get("close_ms") or r["open_ms"] + HOUR_MS - 1)
+        else:
+            t0, o, h, lo, c = int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])
+            t1 = int(r[6] if len(r) > 6 else t0 + HOUR_MS - 1)
+        out.append({"open_ms": t0, "open": o, "high": h, "low": lo, "close": c, "close_ms": t1, "closed": t1 < now})
+    return out
+
+def btc_metrics_from_ks(ks, now=None, lookback_h=6):
+    """From BTCUSDT 1h klines -> metrics dict, or {} if too short. Includes candle list for rebound checks."""
+    now = int(now or now_ms()); rows = btc_parse_klines(ks, now)
+    if len(rows) < 26:
+        return {}
+    c = [r["close"] for r in rows]; lb = int(lookback_h)
+    rets = [(c[i] / c[i - 1] - 1) * 100 for i in range(len(c) - lb, len(c)) if c[i - 1] > 0]
+    return {"t": now, "px": c[-1], "chg24": round((c[-1] / c[-25] - 1) * 100, 2),
+            "worst1h": round(min(rets), 2) if rets else 0.0, "lb": lb, "ks": rows}
+
+def btc_metrics(cfg, st, now=None, force=False):
+    """{'t','px','chg24','worst1h','ks'} from BTCUSDT 1h klines (cached in st['guard']['btc']) or {} when unknown."""
+    now = now or now_ms(); g = st.setdefault("guard", {}); b = g.get("btc") or {}
+    if not force and b.get("t") and now - b["t"] < GUARD_BTC_TTL_MS and b.get("ks"):
+        return b
+    p = btc_guard_params(cfg)
+    try:
+        ks = klines(cfg, "BTCUSDT", "1h", limit=max(26, p["lb"] + 2, p["max_h"] + 3, 60))
+    except Exception as e:
+        log(f"BTC 가드: 시세 조회 실패 ({type(e).__name__})")
+        ks = None
+    fresh = btc_metrics_from_ks(ks, now, p["lb"]) if ks else {}
+    if not fresh:
+        return b if b.get("t") and now - b["t"] < GUARD_BTC_STALE_MS else {}
+    g["btc"] = fresh
+    return fresh
+
+def btc_trigger_reason(cfg, b):
+    """Why the 24h / 1h crash trigger is on, or None. Unknown/missing metrics -> None (do not newly trigger)."""
+    if not b or b.get("px") is None:
+        return None
+    p = btc_guard_params(cfg)
+    if b["chg24"] <= p["chg24"] + 1e-9:
+        return f"BTC 24시간 {b['chg24']:+.2f}% ≤ {p['chg24']:g}%"
+    if b["worst1h"] <= p["h1"] + 1e-9:
+        return f"BTC 최근 {b.get('lb', p['lb'])}시간 안 1시간 {b['worst1h']:+.2f}% ≤ {p['h1']:g}%"
+    return None
+
+def btc_window_low(rows, now, hours, start_ms=0):
+    """(min low, open_ms of the latest candle that printed that low) in [max(start_ms, now-hours), now]."""
+    lo_cut = (now or 0) - int(hours * HOUR_MS) if hours is not None else 0
+    lo_cut = max(int(start_ms or 0), lo_cut)
+    best = None
+    for r in rows or []:
+        if r["close_ms"] < lo_cut and r["open_ms"] + HOUR_MS - 1 < lo_cut:
+            continue
+        if best is None or r["low"] < best[0] - 1e-12 or (abs(r["low"] - best[0]) <= 1e-12 and r["open_ms"] >= best[1]):
+            best = (r["low"], r["open_ms"])
+    return best
+
+def btc_update_crash_low(g, rows, now, lookback_h=6):
+    """Set or lower crash_low from klines. First latch: min low of the lookback window. Later: any new lower low."""
+    if g.get("crash_low") is None:
+        hit = btc_window_low(rows, now, lookback_h)
+        if hit:
+            g["crash_low"], g["crash_low_ms"] = hit[0], hit[1]
+        return
+    hit = btc_window_low(rows, now, None, start_ms=int(g.get("btc_on_ms") or 0))
+    if hit and hit[0] < float(g["crash_low"]) - 1e-12:
+        g["crash_low"], g["crash_low_ms"] = hit[0], hit[1]
+
+def btc_rebound_status(cfg, g, b, now=None):
+    """Rebound checklist against the latched crash_low. ready=True only covers rebound (not the trigger)."""
+    now = int(now or now_ms()); p = btc_guard_params(cfg)
+    low = g.get("crash_low"); px = (b or {}).get("px")
+    rows = (b or {}).get("ks") or []
+    out = {"crash_low": low, "px": px, "rebound_pct": None, "rebound_ok": False, "nolow_ok": False,
+           "hours_since_low": None, "green_n": 0, "green_ok": False, "missing": [], "ready": False}
+    if not low or not px:
+        out["missing"] = ["저점/시세 없음"]; return out
+    out["rebound_pct"] = round((px / float(low) - 1) * 100, 2)
+    out["rebound_ok"] = px >= float(low) * (1 + p["rebound"] / 100) - 1e-9
+    low_ms = int(g.get("crash_low_ms") or 0)
+    out["hours_since_low"] = round((now - low_ms) / HOUR_MS, 2) if low_ms else None
+    # no new (strictly lower) low for nolow_h hours; an equal low does not reset the clock
+    recent = btc_window_low(rows, now, p["nolow_h"])
+    out["nolow_ok"] = bool(low_ms and (now - low_ms) >= p["nolow_h"] * HOUR_MS - 1
+                           and (not recent or recent[0] >= float(low) - 1e-12))
+    closed = [r for r in rows if r["closed"]]
+    take = closed[-p["green_n"]:] if p["green_n"] else []
+    out["green_n"] = sum(1 for r in take if r["close"] > r["open"] + 1e-12)
+    out["green_ok"] = len(take) == p["green_n"] and out["green_n"] == p["green_n"]
+    if not out["rebound_ok"]:
+        out["missing"].append(f"저점 대비 {out['rebound_pct']:+.2f}% (필요 +{p['rebound']:g}%)")
+    if not out["nolow_ok"]:
+        have = out["hours_since_low"]
+        out["missing"].append(f"신저점 없음 {have if have is not None else 0:g}h/{p['nolow_h']}h")
+    if not out["green_ok"]:
+        out["missing"].append(f"1시간 양봉 {out['green_n']}/{p['green_n']}개")
+    out["ready"] = not out["missing"]
+    return out
+
+def btc_latched(st):
+    return bool((st.get("guard") or {}).get("btc_on"))
+
+def btc_clear_latch(g, now):
+    g["btc_on"] = False; g["btc_off_ms"] = now
+    for k in ("crash_low", "crash_low_ms", "btc_max_notice_ms"):
+        g.pop(k, None)
+
+def guard_reasons(cfg, st, now=None, fetch=True):
+    """-> [(kind, text)] of active guards ('loss' / 'btc'). Empty list = new entries allowed.
+    BTC blocks while latched (even after the 24h/1h trigger has cleared, until rebound is confirmed).
+    Missing/stale quotes never newly trigger; a latch already on stays on."""
+    now = now or now_ms(); out = []
+    if cfg.get("daily_loss_guard", True):
+        lim = float(cfg.get("daily_loss_limit_usdt", 40)); loss = today_realized(cfg, st, now)
+        if loss <= -lim + 1e-9:
+            out.append(("loss", f"오늘(KST) 단타 실현 손익 ${loss:+.2f} 이 하루 손실 한도 -${lim:g} 에 닿음"))
+    if not cfg.get("btc_guard", True):
+        return out
+    b = btc_metrics(cfg, st, now) if fetch else ((st.get("guard") or {}).get("btc") or {})
+    fresh = bool(b and b.get("t") and now - b["t"] < GUARD_BTC_STALE_MS)
+    trig = btc_trigger_reason(cfg, b) if fresh else None
+    if btc_latched(st):
+        g = st.get("guard") or {}
+        rb = btc_rebound_status(cfg, g, b, now) if fresh else {"missing": ["시세 확인 안 됨"], "crash_low": g.get("crash_low"), "rebound_pct": None}
+        if trig:
+            out.append(("btc", trig + " (되돌림 대기)"))
+        else:
+            low = rb.get("crash_low"); rp = rb.get("rebound_pct")
+            miss = ", ".join(rb.get("missing") or ["되돌림 대기"])
+            low_s = f"저점 ${low:g}" + (f" 대비 {rp:+.2f}%" if rp is not None else "")
+            out.append(("btc", f"되돌림 대기: {low_s} · 남은 조건: {miss}"))
+    elif trig:
+        out.append(("btc", trig))
+    return out
+
+def guard_refusal(cfg, st):
+    try:
+        gr = guard_reasons(cfg, st)
+    except Exception as e:
+        log(f"안전장치 확인 오류: {type(e).__name__}"); return None
+    return ("🛡 안전장치: " + "; ".join(x for _, x in gr) + " → 새 진입 안 함") if gr else None
+
+def guard_tick(cfg, st, now=None):
+    """Every tick: latch/update crash_low; one Telegram notice on latch, on rebound release, and once if still on after max_h."""
+    now = now or now_ms(); g = st.setdefault("guard", {}); p = btc_guard_params(cfg)
+    try:
+        # daily loss first (uses guard_reasons, which may fetch BTC — that's fine)
+        gr_loss = dict(guard_reasons(cfg, st, now))
+    except Exception as e:
+        log(f"안전장치 확인 오류: {type(e).__name__}"); return
+    day = kst_day(now)
+    if "loss" in gr_loss and g.get("loss_day") != day:
+        g["loss_day"] = day; g["loss_ms"] = now
+        tg_send(cfg, f"[{NAME}] 🛡 하루 손실 한도 도달: {gr_loss['loss']}.\n오늘(KST) 남은 시간 동안 새 진입(자동주문·롱 버튼)을 막아요. "
+                     f"열린 포지션의 손절/익절은 그대로예요. 내일 0시(KST)에 자동으로 풀려요.")
+        log("안전장치 ON: " + gr_loss["loss"])
+    if not cfg.get("btc_guard", True):
+        if g.get("btc_on"):
+            btc_clear_latch(g, now)
+        return
+    b = g.get("btc") or {}
+    fresh = bool(b and b.get("t") and now - b["t"] < GUARD_BTC_STALE_MS)
+    if not fresh:
+        if g.get("btc_on"):
+            log("BTC 가드: 시세가 30분 이상 갱신 안 됨 → 래치는 유지, 새로 발동/해제는 안 함")
+        return
+    trig = btc_trigger_reason(cfg, b)
+    if trig and not g.get("btc_on"):
+        g["btc_on"] = True; g["btc_on_ms"] = now; g.pop("btc_max_notice_ms", None)
+        g.pop("crash_low", None); g.pop("crash_low_ms", None)
+        btc_update_crash_low(g, b.get("ks") or [], now, p["lb"])
+        low = g.get("crash_low")
+        tg_send(cfg, f"[{NAME}] ⛔ BTC 급락 가드 발동: {trig}.\n"
+                     f"저점 ${low:g}부터 되돌림(저점 대비 +{p['rebound']:g}% · {p['nolow_h']}시간 신저점 없음 · "
+                     f"1시간 양봉 {p['green_n']}개)이 확인될 때까지 새 진입을 막아요. 열린 포지션의 손절/익절은 그대로예요.")
+        log("안전장치 ON: " + trig); return
+    if not g.get("btc_on"):
+        return
+    btc_update_crash_low(g, b.get("ks") or [], now, p["lb"])
+    rb = btc_rebound_status(cfg, g, b, now)
+    if trig:
+        pass          # still in the crash → stay latched even if rebound numbers look good
+    elif rb.get("ready"):
+        low, rp = rb.get("crash_low"), rb.get("rebound_pct")
+        btc_clear_latch(g, now)
+        tg_send(cfg, f"[{NAME}] ✅ 되돌림 확인, 진입 재개: 저점 ${low:g} 대비 {rp:+.2f}%")
+        log(f"안전장치 OFF: BTC 되돌림 확인 (저점 ${low:g} 대비 {rp:+.2f}%)"); return
+    if p["max_h"] > 0 and now - int(g.get("btc_on_ms") or now) >= p["max_h"] * HOUR_MS and not g.get("btc_max_notice_ms"):
+        g["btc_max_notice_ms"] = now
+        low, rp = rb.get("crash_low"), rb.get("rebound_pct")
+        miss = ", ".join(rb.get("missing") or []) or (trig or "급락 조건 유지")
+        tg_send(cfg, f"[{NAME}] ⚠️ BTC 급락 가드가 {p['max_h']}시간째 유지 중이에요. 되돌림이 아직 확인되지 않아 자동으로 풀지 않았어요. "
+                     f"저점 ${low:g}" + (f" 대비 {rp:+.2f}%" if rp is not None else "") + f" · 남은 조건: {miss}. "
+                     f"기다리거나, 수동으로 풀려면 설정에서 btc_guard 를 끄세요.")
+        log(f"BTC 가드: {p['max_h']}시간 경과, 래치 유지 (알림 1회)")
+
+def guard_lines(cfg, st):
+    lim = float(cfg.get("daily_loss_limit_usdt", 40)); loss = today_realized(cfg, st)
+    try:
+        b = btc_metrics(cfg, st) if cfg.get("btc_guard", True) else {}
+    except Exception:
+        b = {}
+    now = now_ms(); g = st.get("guard") or {}
+    gr = dict(guard_reasons(cfg, st, now, fetch=False))
+    l1 = (f"🛡 하루 손실 가드 {'OFF(설정)' if not cfg.get('daily_loss_guard', True) else '⛔발동' if 'loss' in gr else '대기'}: "
+          f"오늘 실현 ${loss:+.2f} / 한도 -${lim:g}")
+    p = btc_guard_params(cfg)
+    if not cfg.get("btc_guard", True):
+        l2 = "🛡 BTC 급락 가드 OFF(설정)"
+    elif g.get("btc_on"):
+        rb = btc_rebound_status(cfg, g, b, now) if b else {"missing": ["시세 확인 안 됨"], "crash_low": g.get("crash_low"),
+                                                          "rebound_pct": None, "green_n": 0, "nolow_ok": False}
+        low, rp = rb.get("crash_low"), rb.get("rebound_pct")
+        miss = ", ".join(rb.get("missing") or []) or "없음(급락 조건 유지)"
+        l2 = (f"🛡 BTC 급락 가드 ⛔발동: 24h {b.get('chg24', float('nan')):+.2f}% · 최근 {b.get('lb', p['lb'])}h 최저 1h "
+              f"{b.get('worst1h', float('nan')):+.2f}%" if b else "🛡 BTC 급락 가드 ⛔발동: 시세 확인 안 됨(래치 유지)")
+        l2 += (f" · 저점 ${low:g}" + (f" 대비 {rp:+.2f}%" if rp is not None else "") +
+               f" (필요 +{p['rebound']:g}%) · 양봉 {rb.get('green_n', 0)}/{p['green_n']} · 남은 조건: {miss}")
+    elif not b:
+        l2 = "🛡 BTC 급락 가드: 시세 확인 안 됨(이번엔 막지 않음)"
+    else:
+        l2 = (f"🛡 BTC 급락 가드 대기: 24h {b['chg24']:+.2f}% (기준 {p['chg24']:g}%) · "
+              f"최근 {b.get('lb', p['lb'])}h 최저 1h {b['worst1h']:+.2f}% (기준 {p['h1']:g}%)")
+    l3 = (f"피드 미수신 연속 {int(st.get('feed_miss') or 0)}회차 · 대체 버튼 "
+          f"{'ON' if cfg.get('fallback_buttons', True) and cfg.get('auto_fallback', True) else 'OFF'}")
+    return [l1, l2, l3]
+
+def cmd_guards(cfg):
+    st = load_state(cfg)
+    for x in guard_lines(cfg, st):
+        print(x)
+
+# ---------------------------------------------------------------- (1.7) real fill reconciliation -> real_trades.csv
+# Per live scalp trade: entry/exit fills from /fapi/v1/userTrades (the bot's own scf_ buy order + the SELLs of that
+# position), commissions, realizedPnl and FUNDING_FEE income. Read-only signed GETs, incremental (a closed trade is fetched
+# once, then cached in real_trades.json), at most REAL_MAX_PER_SYNC trades per sync, every REAL_EVERY_MS from tick.
+REAL_COLS = ["pid", "coin", "symbol", "source", "auto", "status", "proposal_kst", "entry_kst", "entry_ms", "planned_entry", "entry_px",
+             "entry_slip_pct", "entry_maker", "qty", "notional_usdt", "planned_stop", "planned_tp", "exit_kst", "exit_ms", "exit_px",
+             "exit_reason", "exit_reason_raw", "gross_usdt", "fees_usdt", "funding_usdt", "net_usdt", "net_pct", "bot_net_usdt",
+             "diff_usdt", "n_buy_fills", "n_sell_fills", "data_src", "checked_kst"]
+REAL_EVERY_MS = 30 * 60_000
+REAL_MAX_PER_SYNC = 12
+REAL_SLEEP = 0.3                       # seconds between trades (selftest sets 0)
+REAL_EXIT_MAP = {"tp": "tp", "tp_now": "tp", "stop": "sl", "stop_now": "sl", "timeout": "timeout", "manual": "manual",
+                 "stopped": "manual", "closed_outside": "manual"}
+
+def real_paths(cfg):
+    suf = "_testnet" if cfg.get("testnet") else ""
+    return os.path.join(HERE, f"real_trades{suf}.csv"), os.path.join(HERE, f"real_trades{suf}.json")
+
+def _r(x, n=6):
+    return round(float(x), n) if isinstance(x, (int, float)) else ""
+
+def real_base(p, t):
+    exit_raw = t.get("exit_reason") or ""
+    st_ = t.get("status")
+    status = ("closed" if st_ == "closed" else "open" if st_ in OPEN_STATES and float(t.get("filled_qty") or 0) > 0
+              else "pending" if st_ in OPEN_STATES else "error" if st_ == "error" else "unfilled")
+    return {"pid": p["pid"], "coin": p["coin"], "symbol": p["symbol"], "source": p.get("src", ""), "auto": p.get("auto") or "",
+            "status": status, "proposal_kst": iso(p.get("created_ms")), "planned_entry": p.get("entry"), "planned_stop": p.get("stop"),
+            "planned_tp": p.get("tp"), "exit_reason_raw": exit_raw, "exit_reason": REAL_EXIT_MAP.get(exit_raw, exit_raw) if status == "closed" else "",
+            "bot_net_usdt": _r(t.get("pnl_usdt"), 4), "checked_kst": iso(now_ms())}
+
+def real_from_bot(p, t, rec):
+    """Fallback / open trades: the bot's own exchange-based booking (already from fills, but not re-read now)."""
+    fill, q = t.get("fill_px"), float(t.get("filled_qty") or 0)
+    rec.update(entry_ms=t.get("filled_ms") or "", entry_kst=iso(t.get("filled_ms")), entry_px=_r(fill, 10), qty=_r(q, 12),
+               notional_usdt=_r(t.get("notional"), 4), entry_maker=t.get("entry_maker", ""), data_src="bot")
+    if rec["status"] == "closed":
+        rec.update(exit_ms=t.get("exit_ms") or "", exit_kst=iso(t.get("exit_ms")), exit_px=_r(t.get("exit_px"), 10),
+                   gross_usdt=trade_gross(t), fees_usdt=_r(t.get("fees_usdt"), 6), funding_usdt=_r(t.get("funding_usdt"), 6),
+                   net_usdt=_r(t.get("pnl_usdt"), 4), net_pct=_r(t.get("pnl_pct"), 2), diff_usdt=0.0)
+    return rec
+
+def real_record(cfg, p, t, trades_fn=None, funding_fn=None):
+    """One closed live trade -> record from userTrades + funding. Falls back to the bot booking when no fills are visible."""
+    rec = real_base(p, t)
+    if rec["status"] != "closed" or not t.get("exit_ms"):
+        return real_from_bot(p, t, rec)
+    sym = p["symbol"]; start = int(t.get("placed_ms") or t.get("filled_ms") or p["created_ms"]) - 60_000
+    end = int(t["exit_ms"]) + 15 * 60_000
+    rows = sorted((trades_fn or user_trades)(cfg, sym, start, end), key=lambda x: int(x.get("time") or 0))
+    boid = t.get("buy_order_id")
+    buys = [x for x in rows if x.get("side") == "BUY" and (boid is None or str(x.get("orderId")) == str(boid))]
+    if not buys:
+        return real_from_bot(p, t, rec)
+    bq = sum(float(x["qty"]) for x in buys); t0 = int(buys[0].get("time") or 0)
+    sells, sq = [], 0.0
+    for x in rows:
+        if x.get("side") != "SELL" or int(x.get("time") or 0) < t0 or sq >= bq * 0.999 - 1e-12:
+            continue
+        sells.append(x); sq += float(x["qty"])
+    bs, ss = fills_summary(cfg, buys, "BUY"), fills_summary(cfg, sells, "SELL")
+    if any("realizedPnl" in x for x in sells):
+        gross = sum(float(x.get("realizedPnl") or 0) for x in sells)
+    else:
+        gross = ss["quote"] - bs["avg"] * ss["qty"]
+    fees = bs["fee"] + ss["fee"]
+    last = max((int(x.get("time") or 0) for x in sells), default=0) or int(t["exit_ms"])
+    try:
+        funding = float((funding_fn or funding_paid)(cfg, sym, t0, last + 60_000))
+    except Exception as e:
+        funding = float(t.get("funding_usdt") or 0); log(f"실전 대조 펀딩 조회 실패 {sym}: {type(e).__name__}")
+    net = gross - fees + funding; cost = bs["quote"] / LEVERAGE
+    rec.update(entry_ms=t0, entry_kst=iso(t0), entry_px=_r(bs["avg"], 10), qty=_r(bq, 12), notional_usdt=_r(bs["quote"], 4),
+               entry_maker=bs["maker"], entry_slip_pct=_r(pct(bs["avg"], float(p["entry"])) if p.get("entry") else "", 3),
+               exit_ms=last, exit_kst=iso(last), exit_px=_r(ss["avg"], 10) if ss["qty"] else "",
+               gross_usdt=_r(gross, 4), fees_usdt=_r(fees, 6), funding_usdt=_r(funding, 6), net_usdt=_r(net, 4),
+               net_pct=_r(net / cost * 100, 2) if cost else "", n_buy_fills=len(buys), n_sell_fills=len(sells),
+               data_src="fills" if ss["qty"] >= bq * 0.999 - 1e-12 else "fills_partial")
+    if isinstance(t.get("pnl_usdt"), (int, float)):
+        rec["diff_usdt"] = round(net - t["pnl_usdt"], 4)
+    return rec
+
+def write_real_csv(path, recs):
+    rows = sorted(recs.values(), key=lambda r: (str(r.get("proposal_kst") or ""), r["pid"]))
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=REAL_COLS, extrasaction="ignore"); w.writeheader(); w.writerows(rows)
+    os.replace(tmp, path)
+
+def real_sync(cfg, st=None, force=False, refetch=False, now=None, trades_fn=None, funding_fn=None, limit=None):
+    """-> {'fetched','cached','records','pending'} or None when skipped. Never writes the state file."""
+    if cfg.get("dry_run") or not cfg.get("real_fills", True) or not cfg.get("api_key") or not cfg.get("api_secret"):
+        return None
+    now = now or now_ms(); csv_p, js_p = real_paths(cfg)
+    db = load_json(js_p, None) or {"v": 1, "records": {}, "last_ms": 0}
+    if not force and now - int(db.get("last_ms") or 0) < REAL_EVERY_MS:
+        return None
+    st = st if st is not None else load_state(cfg)
+    recs = db.setdefault("records", {}); fetched = cached = pending = 0
+    cap = REAL_MAX_PER_SYNC if limit is None else limit
+    for pid in st["order"]:
+        p = st["proposals"].get(pid) or {}; t = p.get("trade") or {}
+        if not t or t.get("mode") != "live":
+            continue
+        if t.get("status") != "closed":
+            recs[pid] = real_from_bot(p, t, real_base(p, t)); continue
+        old = recs.get(pid) or {}
+        if not refetch and old.get("status") == "closed" and str(old.get("_exit_ms_bot")) == str(t.get("exit_ms")) \
+                and old.get("data_src") in ("fills", "fills_partial"):
+            cached += 1; continue
+        if cap is not None and fetched >= cap:
+            pending += 1
+            if not old:
+                recs[pid] = real_from_bot(p, t, real_base(p, t))
+            continue
+        try:
+            rec = real_record(cfg, p, t, trades_fn, funding_fn)
+        except Exception as e:
+            log(f"실전 대조 실패 {pid}: {type(e).__name__}: {str(e)[:120]}")
+            rec = real_from_bot(p, t, real_base(p, t))
+        rec["_exit_ms_bot"] = t.get("exit_ms"); recs[pid] = rec; fetched += 1
+        if REAL_SLEEP:
+            time.sleep(REAL_SLEEP)
+    db["last_ms"] = now if not pending else now - REAL_EVERY_MS + 2 * 60_000    # backlog -> next batch in ~2 min
+    save_json(js_p, db); write_real_csv(csv_p, recs)
+    return {"fetched": fetched, "cached": cached, "records": len(recs), "pending": pending}
+
+def cmd_real_sync(cfg, args):
+    if cfg.get("dry_run"):
+        print("모의(dry_run) 모드라 실제 체결이 없어요."); return
+    r = real_sync(cfg, force=True, refetch="--all" in args, limit=None if "--all" in args else REAL_MAX_PER_SYNC)
+    if r is None:
+        print("건너뜀 (real_fills=false 이거나 API 키 없음)"); return
+    print(f"실전 체결 대조: 새로 조회 {r['fetched']}건 · 캐시 {r['cached']}건 · 남은 {r['pending']}건 · 전체 {r['records']}건 → {os.path.basename(real_paths(cfg)[0])}")
 
 # ---------------------------------------------------------------- (1.3.2) shadow C: rule screener every run, NEVER ordered
 SHADOW_COLS = ["slot_kst", "time_kst", "created_ms", "valid_until_kst", "valid_ms", "coin", "symbol", "price", "entry", "stop", "tp",
@@ -3143,10 +3582,25 @@ def cmd_watchdog(cfg):
         poll_feed(cfg, st)
         got = [e for e in st["feed_log"] if e.get("iat", 0) >= slot - 30 * 60_000 and not str(e.get("result", "")).startswith("refused: 필드")]
         key = f"{slot}"
+        if got:
+            st["feed_miss"] = 0
         if not got and key not in st["slots_done"]:
-            fb = cfg.get("auto_fallback") and not kill_switch_on(cfg)
-            tg_send(cfg, f"[{NAME}] {kst_str(slot)} 회차 피코 제안이 안 왔어요 (구독 종료/오류?)."
-                    + (" 대신 규칙 스크리너로 후보를 찾아요." if fb else " auto_fallback=false 라 이번 회차는 쉬어요."))
+            n = st["feed_miss"] = int(st.get("feed_miss") or 0) + 1            # (1.7) consecutive missed slots
+            gw = guard_refusal(cfg, st)
+            if not cfg.get("auto_fallback"):
+                why = " auto_fallback=false 라 이번 회차는 쉬어요."
+            elif not cfg.get("fallback_buttons", True):
+                why = " fallback_buttons=false 라 대체 버튼은 안 보내고 이번 회차는 쉬어요."
+            elif kill_switch_on(cfg):
+                why = " 킬 스위치 ON 이라 이번 회차는 쉬어요."
+            elif gw:
+                why = f" {gw} → 대체 버튼도 안 보내요."
+            else:
+                why = ""
+            fb = not why
+            tg_send(cfg, f"[{NAME}] ⚠️ 피드 미수신 {n}회차째: {kst_str(slot)} 회차 피코 제안이 안 왔어요 (구독 종료/오류?)."
+                    + (" 대신 규칙 스크리너로 후보를 찾아요 (승인 버튼)." if fb else why)
+                    + ("\n연속으로 안 와요 → 피코 쪽 피드 설정(SCALP_FEED_URL/SECRET)이나 서버 set-feed 를 확인해 주세요." if n >= 2 else ""))
             if fb:
                 run_screener_slot(cfg, st, slot)
             st["slots_done"] = (st["slots_done"] + [key])[-60:]
@@ -3164,10 +3618,14 @@ def cmd_tick(cfg, seconds=50):
         t_end = time.time() + seconds
         account_snapshot(cfg)          # botboard 자산 카드용 (5분에 한 번, 실패해도 tick 계속)
         income_sync(cfg)               # (1.3) 수수료·펀딩·실현손익 기록 (15분에 한 번, 실패해도 tick 계속)
+        try:
+            real_sync(cfg)             # (1.7) 실전 체결 대조 real_trades.csv (30분에 한 번, 상태 파일은 안 바꿈)
+        except Exception as e:
+            log(f"실전 체결 대조 실패: {type(e).__name__}")
         with Lock(30) as ok:
             if not ok:
                 return
-            st = load_state(cfg); poll_feed(cfg, st); follow_all(cfg, st); save_json(state_path(cfg), st)
+            st = load_state(cfg); poll_feed(cfg, st); follow_all(cfg, st); guard_tick(cfg, st); save_json(state_path(cfg), st)
             offset = st.get("tg_offset", 0)
             try:
                 order_sync(cfg, st)    # (1.5) 바이낸스 주문 vs 봇 상태 → order_sync.json (봇보드 ⚠️), 주문은 안 바꿈
@@ -4567,7 +5025,8 @@ def cmd_selftest():
     _selftest_shadow()
     _selftest_close()
     _selftest_orders()
-    print("selftest OK (1.6.0: 주문 직전 보유금 가드(사용 가능 < 새 주문×1.01 → 주문 안 함·잔고 조회 실패 → 주문 안 함·모의 제외)·balance-json, 1.5.0: order 미리보기(읽기 전용)·익절/손절 수정(손절 새로 건 뒤 옛것 취소, 익절 교체·일부 체결 반영, 주문 1개만)·익절만/손절만 취소(tick 이 다시 안 검)·미체결 진입 취소·롱 전용/호가 단위/1.3R 경고·발동 후 거부·잠금·모의, 수정 기록(KST)·일지 manual_edit, order_sync 불일치 표시, 1.4.0: close PID|COIN(모의·실전, 잠금, 손절·익절 취소→시장가 reduceOnly 내 수량만, manual 일지, 배율 변경 없음, 정리 중 재주문 없음, 미체결 진입 취소, 같은 코인 여러 건 → pid 요구, 없는 거래 거부, 이미 정리된 포지션 → closed_outside), 1.3.2: 그림자 C(규칙 스크리너) 기록·회차당 1번·주문/텔레그램 없음·상태 파일 안 바꿈·결과 계산·꺼짐, 1.3.1: 정리 체결 지연 → 재시도·주문 avgPrice·closing 대기·income 계산(종료가 0 금지), repair-journal 미리보기·백업·적용, 서명, -1021 재동기화, 레버리지 1배 고정·숏 차단, 피드 HMAC·만료·재전송, 제외 코인, $20 상한, "
+    _selftest_guards()
+    print("selftest OK (1.7.1: BTC 급락 가드 되돌림 확인 후 재개(저점 대비 +3%·2시간 신저점 없음·1시간 양봉 2개·급락 조건이 남아 있으면 유지·48시간 경과 시 알림만)·래치 영속, 1.7.0: 하루 손실 한도(오늘 KST 실현 손익·자동/버튼 둘 다 차단·하루 1번 알림)·BTC 급락 가드(24h·최근 N시간 1h 봉·5분 캐시·조회 실패 시 30분까지 이전 값·래치 유지)·피드 미수신 N회차째 알림·fallback_buttons·실전 체결 대조 real_trades.csv(userTrades·수수료·펀딩·증분·배치 한도·대체 기록), 1.6.0: 주문 직전 보유금 가드(사용 가능 < 새 주문×1.01 → 주문 안 함·잔고 조회 실패 → 주문 안 함·모의 제외)·balance-json, 1.5.0: order 미리보기(읽기 전용)·익절/손절 수정(손절 새로 건 뒤 옛것 취소, 익절 교체·일부 체결 반영, 주문 1개만)·익절만/손절만 취소(tick 이 다시 안 검)·미체결 진입 취소·롱 전용/호가 단위/1.3R 경고·발동 후 거부·잠금·모의, 수정 기록(KST)·일지 manual_edit, order_sync 불일치 표시, 1.4.0: close PID|COIN(모의·실전, 잠금, 손절·익절 취소→시장가 reduceOnly 내 수량만, manual 일지, 배율 변경 없음, 정리 중 재주문 없음, 미체결 진입 취소, 같은 코인 여러 건 → pid 요구, 없는 거래 거부, 이미 정리된 포지션 → closed_outside), 1.3.2: 그림자 C(규칙 스크리너) 기록·회차당 1번·주문/텔레그램 없음·상태 파일 안 바꿈·결과 계산·꺼짐, 1.3.1: 정리 체결 지연 → 재시도·주문 avgPrice·closing 대기·income 계산(종료가 0 금지), repair-journal 미리보기·백업·적용, 서명, -1021 재동기화, 레버리지 1배 고정·숏 차단, 피드 HMAC·만료·재전송, 제외 코인, $20 상한, "
           "승인→격리1배 설정+재확인→post-only 진입→거래소 손절(algo)+익절(reduceOnly)→익절 시 손절 취소, 손절 시 익절 취소, "
           "중복 클릭, 타인 버튼 차단, 만료 취소, 손절 상태 지연 시에도 손절로 판정+남은 익절 취소(LIGHT)·재분류, 진입가 대기(익절가 위 승인→지정가 대기→체결→손절/익절, 체결 기준 24h, 만료 취소, 손절가 이하 거부, 끄기), 부분체결 보호, 24시간 정리(내 수량만), 늦은 승인 보호(AERO), 헤지·레버리지 불일치·남의 포지션 거부, "
           "일/전체/동시 한도, 모의 체결(선물 수수료+펀딩), 가상 결과, 킬 스위치, 앱 수동 정리 감지, 즉시 손절, 보호 주문 재시도, "
@@ -4956,6 +5415,221 @@ def _selftest_orders():
     finally:
         g.update(saved)
 
+def _selftest_guards():
+    """(1.7 / 1.7.1) daily loss guard, BTC crash guard (latch + rebound release), feed-miss streak + fallback_buttons, real fill reconciliation."""
+    import tempfile
+    g = globals()
+    names = ("HERE", "now_kst", "tg_call", "signed", "http", "price", "sym_filters", "klines", "log", "run_screener_slot",
+             "REAL_SLEEP", "funding_rate")
+    saved = {k: g[k] for k in names}
+    clock = {"t": datetime(2026, 12, 3, 19, 0, 10, tzinfo=KST)}
+    sent, logs, scr = [], [], []
+    def fake_tg(cfg, method, params, timeout=20):
+        if method == "sendMessage":
+            sent.append(params["text"]); return {"ok": True, "result": {"message_id": len(sent)}}
+        return {"ok": True, "result": {}}
+    def boom(*a, **k):
+        raise AssertionError("must not call the signed API / network here")
+    H = 3_600_000
+    kl = {"closes": [100.0] * 30, "bars": None, "n": 0}
+    def _bars():
+        if kl.get("bars") is not None:
+            return kl["bars"]
+        return [(x, x, x, x) for x in (kl.get("closes") or [100.0] * 30)]
+    def fake_klines(cfg, sym, iv, limit=120, start=None):
+        assert sym == "BTCUSDT" and iv == "1h"
+        kl["n"] += 1; rows = _bars()[-limit:]; t0 = now_ms() - len(rows) * H
+        out = []
+        for i, b in enumerate(rows):
+            o, h, lo, c = b if isinstance(b, (tuple, list)) else (b, b, b, b)
+            out.append((t0 + i * H, o, h, lo, c, 0.0, t0 + (i + 1) * H - 1))
+        return out
+    def set_closes(xs):
+        kl["closes"] = list(xs); kl["bars"] = None; st.get("guard", {}).pop("btc", None)
+    def set_bars(xs):
+        kl["bars"] = list(xs); kl["closes"] = None; st.get("guard", {}).pop("btc", None)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            g.update(HERE=tmp, now_kst=lambda: clock["t"], tg_call=fake_tg, signed=boom, http=boom, klines=fake_klines,
+                     price=lambda cfg, sym: 1.0, sym_filters=lambda cfg, sym: _flt(sym), log=lambda m: logs.append(m),
+                     run_screener_slot=lambda cfg, st, slot: scr.append(slot) or [], REAL_SLEEP=0, funding_rate=lambda cfg, sym: 0.0)
+            cfg = validate_cfg(dict(DEFAULT_CFG, other_bot_dirs=[], telegram_token="999:GRD_guard_token_xxxxxxxxxxxxxxxx", telegram_chat_id="1",
+                                    per_trade_usdt=250.0, daily_budget_usdt=5000.0, total_cap_usdt=5000.0, max_open_trades=6))
+            # config validation
+            for bad in ({"daily_loss_limit_usdt": 0}, {"btc_guard_24h_pct": 5}, {"btc_guard_1h_pct": "x"}, {"btc_guard_lookback_h": 0},
+                        {"btc_guard": "yes"}, {"fallback_buttons": 1}, {"btc_guard_rebound_pct": 0}, {"btc_guard_green_n": 0},
+                        {"btc_guard_nolow_h": 0}, {"btc_guard_max_h": -1}):
+                try:
+                    validate_cfg(dict(DEFAULT_CFG, **bad)); raise AssertionError(f"accepted {bad}")
+                except SystemExit:
+                    pass
+            assert DEFAULT_CFG["daily_loss_limit_usdt"] == 40.0 and DEFAULT_CFG["btc_guard"] and DEFAULT_CFG["fallback_buttons"]
+            assert DEFAULT_CFG["btc_guard_rebound_pct"] == 3.0 and DEFAULT_CFG["btc_guard_nolow_h"] == 2
+            assert DEFAULT_CFG["btc_guard_green_n"] == 2 and DEFAULT_CFG["btc_guard_max_h"] == 48
+            now = now_ms(); today9 = int(datetime(2026, 12, 3, 9, 0, tzinfo=KST).timestamp() * 1000)
+            def prop(pid, coin, created, trade=None):
+                return {"pid": pid, "src": "assistant", "coin": coin, "symbol": coin + "USDT", "created_ms": created, "price": 1.0,
+                        "entry": 1.0, "stop": 0.96, "tp": 1.05, "valid_ms": created + 7 * H, "usdt": 250.0, "reason": "", "metrics": {},
+                        "msg_id": None, "decision": "buy" if trade else None, "decision_ms": created if trade else None, "trade": trade, "hypo": None}
+            st = new_state()
+            # yesterday's loss does not count; today's -$25 + -$16 = -$41 <= -$40
+            for pid, ex_ms, pnl in (("A1", today9 - 20 * H, -30.0), ("A2", today9 + H, -25.0), ("A3", today9 + 2 * H, -16.0)):
+                st["proposals"][pid] = prop(pid, "C" + pid, ex_ms - H, {"status": "closed", "mode": "live", "exit_ms": ex_ms, "pnl_usdt": pnl,
+                                                                     "filled_qty": 250.0, "fill_px": 1.0})
+                st["order"].append(pid)
+            assert today_realized(cfg, st) == -41.0
+            # BTC flat -> only the loss guard
+            gr = dict(guard_reasons(cfg, st)); assert set(gr) == {"loss"} and "-$40" in gr["loss"], gr
+            p = prop("B1", "NEW", now); st["proposals"]["B1"] = p; st["order"].append("B1")
+            r = on_buy(cfg, st, p); assert "안전장치" in r and p["decision"] is None and p["trade"] is None, r
+            assert "주문 안 함 →" in r                 # auto path splits the reason on '→'
+            r = on_buy(dict(cfg, daily_loss_guard=False), st, p); assert p["decision"] == "buy" and "모의" in r, r
+            p.update(decision=None, decision_ms=None, trade=None)
+            assert not guard_reasons(dict(cfg, daily_loss_limit_usdt=50.0), st)
+            # guard_tick: one loss notice per KST day
+            guard_tick(cfg, st); guard_tick(cfg, st)
+            assert sum("하루 손실 한도 도달" in x for x in sent) == 1 and st["guard"]["loss_day"] == "2026-12-03"
+            st["proposals"]["A3"]["trade"]["pnl_usdt"] = -1.0          # back above the limit
+            # BTC crash trigger: 24h -9% -> latch, crash_low recorded, notice once, entries blocked
+            crash = [100.0] * 5 + [100.0 - i * 0.375 for i in range(25)]   # last = 91.0, 24 bars back = 100 -> -9%
+            set_closes(crash); n0 = kl["n"]
+            gr = dict(guard_reasons(cfg, st)); assert set(gr) == {"btc"} and "24시간" in gr["btc"], gr
+            assert on_buy(cfg, st, p).count("안전장치") == 1 and p["decision"] is None
+            guard_reasons(cfg, st); assert kl["n"] == n0 + 1                       # cached
+            guard_tick(cfg, st); guard_tick(cfg, st)
+            assert sum("BTC 급락 가드 발동" in x for x in sent) == 1 and st["guard"]["btc_on"]
+            assert abs(st["guard"]["crash_low"] - 91.0) < 1e-9 and st["guard"].get("crash_low_ms")
+            # still falling: the newest candle prints a lower low after latch -> crash_low updates
+            clock["t"] += timedelta(minutes=6)
+            set_bars([(104, 104, 104, 104)] * 29 + [(91, 91, 88, 88)])   # 24h 88/104=-15.4%, last low after latch
+            guard_tick(cfg, st)
+            assert st["guard"]["btc_on"] and abs(st["guard"]["crash_low"] - 88.0) < 1e-9, st["guard"]
+            # a +3% bounce with 2 green 1h candles still stays latched while the 24h trigger is on
+            clock["t"] += timedelta(minutes=6)
+            set_bars([(104, 104, 104, 104)] * 24 + [(91, 91, 88, 88), (88, 92, 88, 92), (92, 95, 92, 95)])  # 95/104=-8.65%
+            n_sent = len(sent); guard_tick(cfg, st)
+            assert st["guard"]["btc_on"] and abs(st["guard"]["crash_low"] - 88.0) < 1e-9 and len(sent) == n_sent
+            # 1h -6% inside last 6 h (24h only -6%) still counts as trigger
+            clock["t"] += timedelta(minutes=6)
+            set_closes([100.0] * 27 + [100.0, 94.0, 94.0])  # 24h = 94/100=-6%, last-2 return -6%
+            # latch already on; trigger reason should mention 1시간
+            gr = dict(guard_reasons(cfg, st)); assert "1시간" in gr.get("btc", ""), gr
+            # rebound WITHOUT green: trigger cleared, +3% from low, 2h no new low, but last 2 1h are dojis (not green)
+            clock["t"] += timedelta(hours=2, minutes=6)
+            rec = [(100, 100, 100, 100)] * 20 + [(88, 88, 88, 88)] * 7 + [(90.8, 90.8, 90.8, 90.8), (93, 93, 93, 93)]
+            set_bars(rec); guard_tick(cfg, st)
+            assert st["guard"]["btc_on"] and abs(st["guard"]["crash_low"] - 88.0) < 1e-9
+            gr = dict(guard_reasons(cfg, st)); assert "되돌림 대기" in gr.get("btc", "") and "양봉" in gr.get("btc", ""), gr
+            assert not any("되돌림 확인" in x for x in sent)
+            # full rebound: last 2 closed 1h green, +3%, 2h no new low, trigger clear -> release
+            clock["t"] += timedelta(minutes=6)
+            rel = [(100, 100, 100, 100)] * 20 + [(88, 88, 88, 88)] * 7 + [(88, 91, 88, 91), (91, 94, 91, 94)]
+            set_bars(rel); n_sent = len(sent); guard_tick(cfg, st)
+            assert any("되돌림 확인, 진입 재개" in x and "저점 $88" in x for x in sent[n_sent:]), sent[n_sent:]
+            assert not st["guard"]["btc_on"] and "crash_low" not in st["guard"]
+            # restart persistence: latch again, save, reload, same crash_low
+            clock["t"] += timedelta(minutes=6); set_closes(crash); guard_tick(cfg, st)
+            assert st["guard"]["btc_on"] and abs(st["guard"]["crash_low"] - 91.0) < 1e-9
+            save_json(state_path(cfg), st)
+            st_r = load_state(cfg)
+            assert st_r["guard"]["btc_on"] and abs(st_r["guard"]["crash_low"] - 91.0) < 1e-9 and st_r["guard"].get("crash_low_ms")
+            st = st_r
+            # 48h still latched (trigger on) -> one ask-user notice, no silent release
+            clock["t"] += timedelta(hours=49); set_closes(crash); n_sent = len(sent)
+            guard_tick(cfg, st); guard_tick(cfg, st)
+            assert st["guard"]["btc_on"] and sum("시간째 유지" in x for x in sent[n_sent:]) == 1, sent[n_sent:]
+            # stale quotes: stay latched, keep blocking, never release; 30분 미만은 캐시 사용
+            clock["t"] += timedelta(minutes=6); set_closes(crash); guard_tick(cfg, st)
+            g["klines"] = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+            clock["t"] += timedelta(minutes=6); assert dict(guard_reasons(cfg, st)).get("btc")        # stale but < 30 min
+            clock["t"] += timedelta(minutes=40)
+            assert dict(guard_reasons(cfg, st)).get("btc")                                           # latched -> still blocked
+            n_sent = len(sent); guard_tick(cfg, st); assert len(sent) == n_sent and st["guard"]["btc_on"]
+            assert any("래치는 유지" in m for m in logs) and any("BTC 가드: 시세 조회 실패" in m for m in logs)
+            g["klines"] = fake_klines
+            assert not guard_reasons(dict(cfg, btc_guard=False), st)
+            lines = guard_lines(cfg, st)
+            assert len(lines) == 3 and "하루 손실 가드" in lines[0] and "BTC" in lines[1] and "저점" in lines[1] and "피드 미수신" in lines[2]
+            assert "🛡" in status_text(cfg, st) and "저점" in status_text(cfg, st)
+            # watchdog: feed missing -> '피드 미수신 N회차째', fallback buttons unless disabled / guarded
+            st["guard"] = {}; kl["closes"] = [100.0] * 30
+            save_json(state_path(cfg), st)
+            clock["t"] = datetime(2026, 12, 3, 21, 45, 5, tzinfo=KST); del sent[:]
+            cmd_watchdog(cfg)
+            assert len(scr) == 1 and any("피드 미수신 1회차째" in x and "승인 버튼" in x for x in sent), sent
+            clock["t"] = datetime(2026, 12, 4, 3, 45, 5, tzinfo=KST); del sent[:]
+            cmd_watchdog(dict(cfg, fallback_buttons=False))
+            assert len(scr) == 1 and any("피드 미수신 2회차째" in x and "fallback_buttons=false" in x and "SCALP_FEED" in x for x in sent), sent
+            assert load_state(cfg)["feed_miss"] == 2
+            # same slot again -> no second alert / count
+            del sent[:]; cmd_watchdog(cfg); assert not sent and load_state(cfg)["feed_miss"] == 2
+            # guard active -> no fallback buttons
+            st2 = load_state(cfg); st2["proposals"]["A3"]["trade"].update(pnl_usdt=-30.0, exit_ms=int(datetime(2026, 12, 4, 8, 0, tzinfo=KST).timestamp() * 1000))
+            st2["proposals"]["A2"]["trade"]["exit_ms"] = st2["proposals"]["A3"]["trade"]["exit_ms"]; save_json(state_path(cfg), st2)
+            clock["t"] = datetime(2026, 12, 4, 9, 45, 5, tzinfo=KST); del sent[:]
+            cmd_watchdog(cfg)
+            assert len(scr) == 1 and any("피드 미수신 3회차째" in x and "안전장치" in x for x in sent), sent
+            # a signed feed message resets the streak
+            st3 = load_state(cfg); handle_feed_payload(cfg, st3, {"id": "f1", "type": "none", "iat": time.time()}); assert st3["feed_miss"] == 0
+            # ---- real fill reconciliation
+            live = dict(cfg, dry_run=False, api_key="K" * 64, api_secret="S" * 64)
+            assert real_sync(cfg) is None                                    # dry run -> nothing
+            T = int(datetime(2026, 12, 2, 10, 0, tzinfo=KST).timestamp() * 1000)
+            stl = new_state()
+            tr = {"status": "closed", "mode": "live", "placed_ms": T, "filled_ms": T + 60_000, "exit_ms": T + 3 * H, "exit_reason": "tp",
+                  "buy_order_id": 501, "filled_qty": 250.0, "net_qty": 250.0, "fill_px": 1.0, "notional": 250.0, "pnl_usdt": 4.80,
+                  "fees_usdt": 0.18, "funding_usdt": -0.02, "pnl_pct": 1.92, "entry_maker": True, "exit_px": 1.02}
+            stl["proposals"]["R1"] = prop("R1", "AAA", T - 60_000, tr); stl["order"].append("R1")
+            stl["proposals"]["R2"] = prop("R2", "BBB", T, {"status": "cancelled", "mode": "live", "exit_reason": "expired"}); stl["order"].append("R2")
+            stl["proposals"]["R3"] = prop("R3", "CCC", T, {"status": "protected", "mode": "live", "filled_qty": 100.0, "fill_px": 2.5,
+                                                       "filled_ms": T + 5 * 60_000, "notional": 250.0}); stl["order"].append("R3")
+            stl["proposals"]["R4"] = prop("R4", "DDD", T, {"status": "closed", "mode": "dry", "exit_ms": T + H, "pnl_usdt": 1.0}); stl["order"].append("R4")
+            calls = {"t": 0, "f": 0}
+            def fake_trades(cfg, sym, a, b=None):
+                calls["t"] += 1; assert sym == "AAAUSDT" and a <= T + 60_000 and b >= T + 3 * H
+                return [{"side": "BUY", "orderId": 501, "qty": "150", "price": "1.0", "quoteQty": "150", "commission": "0.03", "commissionAsset": "USDT", "maker": True, "time": T + 60_000},
+                        {"side": "BUY", "orderId": 501, "qty": "100", "price": "1.001", "quoteQty": "100.1", "commission": "0.02002", "commissionAsset": "USDT", "maker": True, "time": T + 61_000},
+                        {"side": "BUY", "orderId": 999, "qty": "5", "price": "1.0", "quoteQty": "5", "commission": "0", "commissionAsset": "USDT", "maker": True, "time": T + 62_000},
+                        {"side": "SELL", "orderId": 777, "qty": "250", "price": "1.02", "quoteQty": "255", "commission": "0.051", "commissionAsset": "USDT",
+                         "realizedPnl": "4.9", "maker": True, "time": T + 3 * H}]
+            def fake_fund(cfg, sym, a, b=None):
+                calls["f"] += 1; return -0.02
+            r = real_sync(live, st=stl, force=True, trades_fn=fake_trades, funding_fn=fake_fund)
+            assert r == {"fetched": 1, "cached": 0, "records": 3, "pending": 0}, r
+            rows = list(csv.DictReader(open(real_paths(live)[0], encoding="utf-8-sig")))
+            by = {x["pid"]: x for x in rows}
+            assert set(by) == {"R1", "R2", "R3"} and list(rows[0].keys()) == REAL_COLS
+            a = by["R1"]
+            assert a["status"] == "closed" and a["exit_reason"] == "tp" and a["data_src"] == "fills" and a["n_buy_fills"] == "2" and a["n_sell_fills"] == "1"
+            assert abs(float(a["entry_px"]) - 250.1 / 250) < 1e-9 and abs(float(a["entry_slip_pct"]) - 0.04) < 1e-6, a
+            assert abs(float(a["fees_usdt"]) - 0.10102) < 1e-9 and abs(float(a["gross_usdt"]) - 4.9) < 1e-9
+            assert abs(float(a["net_usdt"]) - round(4.9 - 0.10102 - 0.02, 4)) < 1e-9 and abs(float(a["diff_usdt"]) - round(4.9 - 0.10102 - 0.02 - 4.80, 4)) < 1e-9
+            assert abs(float(a["net_pct"]) - round((4.9 - 0.10102 - 0.02) / 250.1 * 100, 2)) < 1e-9
+            assert by["R2"]["status"] == "unfilled" and by["R3"]["status"] == "open" and by["R3"]["data_src"] == "bot"
+            # incremental: second sync does not re-read the closed trade; not due -> skipped
+            assert real_sync(live, st=stl, trades_fn=fake_trades, funding_fn=fake_fund) is None
+            r = real_sync(live, st=stl, force=True, trades_fn=fake_trades, funding_fn=fake_fund)
+            assert r["fetched"] == 0 and r["cached"] == 1 and calls == {"t": 1, "f": 1}
+            r = real_sync(live, st=stl, force=True, refetch=True, trades_fn=fake_trades, funding_fn=fake_fund); assert r["fetched"] == 1
+            # per-batch cap -> pending, bot booking until fetched
+            r = real_sync(live, st=stl, force=True, refetch=True, limit=0, trades_fn=fake_trades, funding_fn=fake_fund)
+            assert r["pending"] == 1 and r["fetched"] == 0
+            # no fills visible -> bot booking fallback; fetch errors never escape
+            def no_trades(cfg, sym, a, b=None):
+                return []
+            os.remove(real_paths(live)[1])
+            r = real_sync(live, st=stl, force=True, trades_fn=no_trades, funding_fn=fake_fund)
+            a = {x["pid"]: x for x in csv.DictReader(open(real_paths(live)[0], encoding="utf-8-sig"))}["R1"]
+            assert a["data_src"] == "bot" and float(a["net_usdt"]) == 4.8 and a["exit_reason"] == "tp"
+            def bad_trades(cfg, sym, a, b=None):
+                raise RuntimeError("HTTP 429")
+            r = real_sync(live, st=stl, force=True, refetch=True, trades_fn=bad_trades, funding_fn=fake_fund); assert r["fetched"] == 1
+            assert any("실전 대조 실패 R1" in m for m in logs)
+            assert real_sync(dict(live, real_fills=False), st=stl, force=True) is None
+            assert "K" * 20 not in open(real_paths(live)[0], encoding="utf-8-sig").read()
+    finally:
+        g.update(saved)
+
 def tg_sent_has(tg, s):
     return any(s in m["text"] for m in tg["sent"])
 
@@ -4989,6 +5663,8 @@ def main():
         elif c == "balance-json": cmd_balance_json(cfg)
         elif c == "income": cmd_income(cfg, a[1:])
         elif c == "repair-journal": cmd_repair_journal(cfg, a[1:])
+        elif c == "guards": cmd_guards(cfg)
+        elif c == "real-sync": cmd_real_sync(cfg, a[1:])
         elif c == "journal":
             st = load_state(cfg); write_journal(cfg, st); print("저장:", journal_path(cfg))
         elif c == "close": print(cmd_close(cfg, a[1:]))
@@ -5013,7 +5689,7 @@ def main():
         raise
     except Exception as e:
         log(f"오류 ({c}): {e}")
-        if c not in ("tick", "poll", "shadow-eval", "order", "order-sync"):
+        if c not in ("tick", "poll", "shadow-eval", "order", "order-sync", "guards", "real-sync"):
             tg_try(cfg, "sendMessage", {"chat_id": cfg["telegram_chat_id"], "text": f"[{NAME}] 오류 ({c}): {str(e)[:500]}"})
         sys.exit(1)
 

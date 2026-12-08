@@ -115,3 +115,19 @@ nav.tabs a{color:var(--fg);text-decoration:none;border:1px solid var(--line);bor
 .sizing{margin:6px 0;padding:6px 8px;border:1px solid var(--line,#2b3139);border-radius:6px}
 .sizing div{margin:2px 0}
 .fields label.auto input{border-color:var(--warn);border-style:dashed}
+
+/* (2.8.0) 경제 흐름 실시간 지표 · 자금/출금 카드 */
+.mkts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px 10px;margin:6px 0}
+.mkt{display:flex;flex-direction:column}.mkt b{font-size:14px}
+.capital .guide{border-left:3px solid var(--ok);padding:6px 10px;margin:8px 0;font-size:13px}
+.capital .big2{font-size:17px;font-weight:600;margin:4px 0}
+.capital .ctl .row{align-items:center;gap:8px}.capital .row input{padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+.guard .cond{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--line);font-size:13px}
+.alloc .bar{height:8px;border-radius:4px;background:#21262d;overflow:hidden;margin-top:4px}
+.alloc .bar i{display:block;height:100%}
+.alloc .kv,.guard .kv{margin:6px 0}
+@media (max-width:420px){
+  nav.tabs a{padding:8px 10px}
+  .fields{grid-template-columns:1fr 1fr}
+  .guard .cond{flex-direction:column;gap:0}
+}

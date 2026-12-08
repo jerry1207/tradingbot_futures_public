@@ -1,0 +1,60 @@
+{
+  "dry_run": true,
+  "enabled": true,
+  "leverage": 1,
+  "allow_short": false,
+  "long_only": true,
+  "max_order_krw": 1000000,
+  "max_open_per_market": 2,
+  "max_new_per_day": 2,
+  "daily_loss_limit_krw": 150000,
+  "entry_limit_buffer_pct": 0.003,
+  "us_fractional_if_needed": true,
+  "usd_buffer": 1.02,
+  "min_order_gap_sec": 30,
+  "client_order_prefix": "st",
+  "loop_seconds": 20,
+  "balance_snapshot_sec": 900,
+  "signal_source": "builtin",
+  "builtin_scan": true,
+  "cancel_entry_after_window": true,
+  "ws_in_dry_run": false,
+  "markets": {
+    "KR": {"order_krw": 500000, "max_open": 2, "max_new_per_day": 2, "trade": true},
+    "US": {"order_krw": 300000, "max_open": 2, "max_new_per_day": 2, "trade": false}
+  },
+  "strategy": {
+    "KR": {
+      "style": "volume_surge",
+      "window": "kr_afternoon",
+      "hold_days": 5,
+      "stop_pct": 0.05,
+      "tp_pct": 0.05,
+      "vol_mult": 2.0,
+      "lookback": 20,
+      "pullback_fast": 20,
+      "pullback_slow": 50,
+      "max_picks": 2
+    },
+    "US": {
+      "style": "volume_surge",
+      "window": "us_open30",
+      "hold_days": 3,
+      "stop_pct": 0.05,
+      "tp_pct": 0.08,
+      "vol_mult": 2.0,
+      "lookback": 20,
+      "pullback_fast": 20,
+      "pullback_slow": 50,
+      "max_picks": 2
+    }
+  },
+  "universe_files": {"KR": "universes/kr.txt", "US": "universes/us.txt"},
+  "account_seq": null,
+  "client_id": "",
+  "client_secret": "",
+  "telegram_token": "",
+  "telegram_chat_id": "",
+  "feed_url": "",
+  "feed_secret": ""
+}

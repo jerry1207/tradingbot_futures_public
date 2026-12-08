@@ -4,6 +4,8 @@
 *.env
 config.json
 botboard.json
+capital_ledger*.json
+real_trades*.json
 state*.json
 account_snapshot*.json
 income_sync*.json
@@ -13,6 +15,8 @@ income_sync*.json
 id_*
 STOP
 .lock
+token_cache.json
+tg_offset.json
 .poll.lock
 .shadow.lock
 *.tmp

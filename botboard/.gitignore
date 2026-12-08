@@ -3,3 +3,5 @@ botboard.log
 __pycache__/
 actions.log
 actions.log.1
+capital_ledger.json
+allocation.json
